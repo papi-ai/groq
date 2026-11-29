@@ -17,11 +17,15 @@ namespace PapiAI\Groq;
 use Generator;
 use PapiAI\Core\Contracts\NamedToolSelectableInterface;
 use PapiAI\Core\Contracts\ProviderInterface;
+use PapiAI\Core\Contracts\TransportInterface;
 use PapiAI\Core\Effort;
 use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\CurlTransport;
+use PapiAI\Core\Http\HttpRequest;
+use PapiAI\Core\Http\ProviderTransport;
 use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -65,6 +69,8 @@ class GroqProvider implements ProviderInterface, NamedToolSelectableInterface
     /** @deprecated Decommissioned 20 March 2025; requests fail. */
     public const MODEL_MIXTRAL_8X7B = GroqModel::Mixtral8x7b->value;
 
+    private readonly ProviderTransport $http;
+
     /**
      * Create a new Groq provider instance.
      *
@@ -72,6 +78,7 @@ class GroqProvider implements ProviderInterface, NamedToolSelectableInterface
      * @param string $defaultModel Default model identifier for chat requests
      * @param int    $defaultMaxTokens Default maximum tokens for responses
      * @param Timeouts $timeouts How long to wait on the network
+     * @param TransportInterface|null $transport What carries the requests; a CurlTransport with those timeouts unless given
      */
     public function __construct(
         private readonly string $apiKey,
@@ -79,7 +86,9 @@ class GroqProvider implements ProviderInterface, NamedToolSelectableInterface
         private readonly int $defaultMaxTokens = 4096,
         private readonly ?Effort $defaultEffort = null,
         private readonly Timeouts $timeouts = new Timeouts(),
+        ?TransportInterface $transport = null,
     ) {
+        $this->http = new ProviderTransport($this->getName(), $transport ?? new CurlTransport($timeouts));
     }
 
     /**
@@ -369,34 +378,21 @@ class GroqProvider implements ProviderInterface, NamedToolSelectableInterface
      *
      * @return array The decoded JSON response
      *
-     * @throws RuntimeException        When the cURL request fails
+     * @throws RuntimeException        When the request gets no answer
      * @throws AuthenticationException When the API key is invalid
      * @throws RateLimitException      When the rate limit is exceeded
      * @throws ProviderException       When the API returns an error
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init($this->chatUrl());
-
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("Groq API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
 
@@ -456,33 +452,29 @@ class GroqProvider implements ProviderInterface, NamedToolSelectableInterface
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init($this->chatUrl());
+        $stream = $this->http->stream(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            ['Content-Type: application/json', 'Authorization: Bearer ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
 
-        $buffer = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-            CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$buffer) {
-                $buffer .= $data;
+        if ($stream->status >= 400) {
+            yield from $this->eventsIn($stream->status, '', $stream->body());
 
-                return strlen($data);
-            },
-        ]);
-        $this->timeouts->applyToStream($ch);
+            return;
+        }
 
-        curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-
-        yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
+        foreach ($stream->lines() as $line) {
+            yield from $this->eventsIn($stream->status, '', $line);
+        }
     }
 
     /**
      * The events of a streamed response, or the failure that came in their place: a request
      * that never reached the API, or one it refused.
+     *
+     * @param string $transportError Deprecated: the transport reports a request that got no answer, so nothing is passed here
      *
      * @return Generator<int, array<array-key, mixed>>
      */
